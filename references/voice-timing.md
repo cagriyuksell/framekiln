@@ -1,0 +1,98 @@
+<!-- Adapted from motionforge (MIT), https://github.com/aykutucesai/motionforge, commit a7e53dfdb64feadc0813c5f982595f51ae99bef5 -->
+# Voice and timing
+
+The voice is the clock. Get it right first; every scene is cued from its words.
+
+Files in `videos/<slug>/audio/`: `lines/NN.wav` (one per paragraph), `voice.wav`, `words.json` (`[{"w","s","e"}]`, seconds), `segments.json`, `lexicon.json`, `music.*`, `sfx/`, `mix.wav`, `captions.srt`.
+
+## 1. Voice path (ask the user)
+
+| Path | Cost | Notes |
+|---|---|---|
+| No voice | free | on-screen type carries the story; captions become the script |
+| User's own recording | free | most authentic; go to step 4 |
+| Local text-to-speech (for example Kokoro, Piper) | free | check which languages each voice covers and read each voice model's license before commercial use |
+| Paid speech API (for example ElevenLabs, OpenAI) | per character or token | the user's own key, from the environment only |
+
+Voice cloning only with the documented consent of the person whose voice it is. Never clone from public videos or other people's media.
+
+## 2. Consent and cost gate (before any paid call)
+1. The script is final and approved. Count the characters that will be sent, spaces included:
+   `python3 -c "import sys;print(len(open(sys.argv[1],encoding='utf-8').read()))" videos/<slug>/audio/tts.txt`
+2. Look up the provider's current price for the user's plan or model and write the date you checked. If you cannot check, give the formula and say the rate is unverified.
+3. Tell the user, in their language: provider, model, voice, number of lines, characters, estimated cost, and that retakes cost again. Example: "Provider X, 14 lines, 1,184 characters, about 1,184 credits at the current rate. Shall I generate?"
+4. Wait for an explicit yes. Tests, auditions and comparisons are paid calls and need the same yes.
+5. Keys come only from environment variables (`ELEVENLABS_API_KEY`, `OPENAI_API_KEY`). Never print them, never write them into a project file, never commit them. Personal voice IDs go in an untracked `.env`.
+
+Until the yes, build with a free scratch voice and label it "scratch, do not ship".
+
+## 3. Generate, one file per paragraph
+Retakes stay cheap and pauses stay controllable. Apply `lexicon.json` replacements before sending.
+
+```bash
+# ElevenLabs-style request (voice id and model are placeholders)
+curl -sS -X POST "https://api.elevenlabs.io/v1/text-to-speech/$ELEVENLABS_VOICE_ID?output_format=mp3_44100_128" \
+  -H "xi-api-key: $ELEVENLABS_API_KEY" -H "Content-Type: application/json" \
+  -d @audio/lines/01.json -o audio/lines/01.mp3
+# 01.json: {"text": "...", "model_id": "<model>", "voice_settings": {"stability": 0.5, "similarity_boost": 0.75}}
+
+# OpenAI-style request
+curl -sS https://api.openai.com/v1/audio/speech -H "Authorization: Bearer $OPENAI_API_KEY" \
+  -H "Content-Type: application/json" -d @audio/lines/01.json -o audio/lines/01.wav
+# 01.json: {"model": "<tts model>", "voice": "<voice>", "input": "...", "response_format": "wav"}
+```
+
+Then:
+1. Check each file: duration above zero, plays to the end, last words present (the timing step catches cut-offs).
+2. Join with deliberate pauses (0.25-0.45 s between sentences, longer before a reveal):
+   `ffmpeg -i 01.wav -i 02.wav -filter_complex "[0]apad=pad_dur=0.35[a];[a][1]concat=n=2:v=0:a=1" -ar 48000 audio/voice.wav`
+3. The user listens to `voice.wav` before you animate. A voice change later shifts every cue.
+
+## 4. Word timings
+```bash
+python3 tools/word_timings.py audio/voice.wav --out audio/words.json --segments-out audio/segments.json \
+  --language <iso> --model small --text audio/tts.txt
+```
+- Main path: faster-whisper with word timestamps (`pip install faster-whisper`); at least `small`, `medium` or larger for Turkish and noisy audio. Pass the language explicitly (`en`, `tr`, ...).
+- Fallback (segment mode) when faster-whisper is missing or timestamps are poor (`--engine segments`): the tool finds pauses, transcribes each segment and spreads words in proportion to letter count.
+- Correct against the script: speech recognition misspells names. Align recognised words to script words and keep the timings with the script spelling. If more than about 20% differ, something is wrong (language, pronunciation, wrong audio). Listen before going on.
+- Look words up by prefix after a time; throw on a miss so a changed script breaks the build instead of shifting a cue silently:
+```js
+const at = (words, prefix, after = 0, locale = "en") => {
+  const p = prefix.toLocaleLowerCase(locale);
+  const hit = words.find(x => x.s >= after - 0.01 &&
+    x.w.replace(/^["'“«]/, "").toLocaleLowerCase(locale).startsWith(p));
+  if (!hit) throw new Error(`word not found: ${prefix}`);
+  return hit.s;
+};
+```
+For Turkish pass locale `"tr"` so `I` and `İ` lowercase correctly.
+
+## 5. Captions
+Build chunks from `words.json` using the display text (digits allowed).
+
+| Rule | Vertical 9:16 | Horizontal 16:9 |
+|---|---|---|
+| Chunk size | 1-4 words, about 24 characters | up to 42 characters per line, 2 lines |
+| Break after | sentence end; comma once 2+ words | sentence end; before a word that passes 42 characters |
+| Orphans | never a lone last word; pull it into the previous chunk | balance two lines |
+| Minimum on screen | 0.6 s | 0.6 s |
+| Overlap | none | none |
+
+- Sentence ends are `. ! ? ...` except abbreviations and initials (`Dr. Prof. vs. etc.`, Turkish `vb. vs. örn. bkz.`), and Turkish ordinals (`3. adım`).
+- Chunks whose starts differ by under 0.05 s are merged, never dropped.
+- Style: current word in the accent color; at least 48 px at 1080 wide; outline or shadow; caption zone y 1150-1500 on 9:16.
+- Always also export `renders/captions.srt`.
+
+## 6. Mixing and loudness
+Targets: integrated -14 LUFS, true peak at most -1 dBTP for Reels, Shorts, TikTok and YouTube; -16 LUFS when the platform or client asks.
+```bash
+bash tools/loudness.sh measure renders/<slug>-v1.mp4
+bash tools/loudness.sh compare audio/voice.wav audio/mix.wav
+bash tools/loudness.sh normalize audio/mix.wav audio/mix-14.wav -14 -1.5
+```
+- Music 18-25 dB below the voice while it speaks, ducked by the voice, may rise in pauses.
+- Sound effects 12-18 dB below the voice, short, on the contact frame; a whoosh starts about 0.25 s before its cut; the biggest hit goes in a pause.
+- Presenter footage and synthetic voice together: match integrated loudness within 1 LU, high-pass both near 80 Hz, crossfade 50-100 ms at each switch.
+- One-pass loudness normalisation misses by about half a LU; finish with the two-pass `normalize` and measure again.
+- Music and effects: the user's own, generated locally, or a license that allows the use (CC0, public domain, CC BY with credit). Record each file in `assets/CREDITS.md`.

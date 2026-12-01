@@ -1,0 +1,8 @@
+.env
+.env.*
+node_modules/
+renders/
+*.mp4
+*.mov
+__pycache__/
+framekiln.config.json
