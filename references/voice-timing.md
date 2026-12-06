@@ -105,7 +105,7 @@ When the scenes were timed to a planned `words.json` (a scratch voice or a plan)
    python3 tools/voice_tone.py audio/take.wav --samples audio/tone-samples   # original + light / medium / strong
    python3 tools/voice_tone.py audio/take.wav audio/take-tone.wav --preset light
    ```
-   Pitch down in semitones with formants kept, a small formant shift for a bigger body, then a broadcast EQ and compressor. Let the user pick by ear; past about -3 semitones most voices sound processed. Own voice only.
+   Pitch down in semitones, then the spectral envelope (formants) set on its own for a bigger body, then a broadcast EQ, compressor and -16 LUFS. `--selftest` proves the formant control on a synthetic resonance; rubberband's own `formant=preserved` had no effect in the ffmpeg builds tested, so do not rely on it. Let the user pick by ear; past about -3 semitones most voices sound processed. Own voice only.
 2. Fit (`tools/voice_fit.py`). It transcribes the take with word timestamps (faster-whisper, CPU fallback when GPU libraries are missing), snaps word starts to the end of the preceding pause, aligns heard words to planned words, and needs at least 60% of planned words matched.
    ```bash
    python3 tools/voice_fit.py --plan audio/words.json --audio audio/take-tone.wav --text script.txt --out audio/fit --mode video
