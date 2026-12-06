@@ -52,7 +52,7 @@ Read `references/voice-timing.md`. Choose a path: no voice, the user's recording
 - Before any paid call: count characters, check the current price, tell the user provider, model, voice, lines, characters, estimated cost, and that retakes cost again. Wait for an explicit yes. Tests are paid calls.
 - Until the yes, use a free scratch voice and label it "scratch, do not ship".
 - Generate one file per paragraph, join with pauses, let the user listen, then time every word (`tools/word_timings.py`), build captions, mix to the loudness target.
-- The user's own recording does not need to hit the planned seconds: `tools/voice_prep.py` checks the take (technical numbers and pronunciation flags; show them to the user), splices re-read sentences, nudges sentence lengths, polishes and deepens the tone, then fits voice and picture; render through its `timemap.json` (`references/voice-timing.md`, step 7).
+- The user's own recording does not need to hit the planned seconds: `tools/voice_prep.py` checks the take (technical numbers and pronunciation flags; show them to the user), splices re-read sentences, nudges sentence lengths, polishes and deepens the tone, fits voice and picture, then silences breaths and mouth noise between phrases; render through its `timemap.json` (`references/voice-timing.md`, step 7).
 
 Done when: `audio/voice.wav`, `words.json`, `captions.srt` and `mix.wav` exist and loudness is within target (`tools/loudness.sh measure`).
 
