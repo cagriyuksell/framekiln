@@ -14,6 +14,7 @@ voice_prep.py - one command from a human take to a voice that sits on the video.
   nudge    stretch each sentence of the voice toward its planned length, capped (default +-8%), pauses kept
   polish   clarity EQ when the take is dull, de-esser, then a deeper tone (voice_tone presets)
   fit      voice_fit.py --mode video: time map so the picture and captions follow the voice
+  breath   voice_gaps.py on fit/voice.wav: breaths, clicks and lip noise between phrases faded to silence (timing unchanged)
 
 Pronunciation flags. The take is transcribed twice per sentence: once free, once with the script sentence as a
 prompt. A planned word is flagged
@@ -450,6 +451,8 @@ def main():
     ap.add_argument("--model", default="medium")
     ap.add_argument("--engine", choices=["psola", "rubberband"], default="psola",
                     help="pitch engine: psola (Praat, needs praat-parselmouth; natural on speech) or rubberband")
+    ap.add_argument("--breath", type=int, choices=[0, 1], default=1,
+                    help="silence breaths, mouth clicks and lip noise between phrases (voice_gaps.py), 1 = on")
     ap.add_argument("--check-only", action="store_true")
     args = ap.parse_args()
     for s in (sys.stdout, sys.stderr):
@@ -527,6 +530,15 @@ def main():
     subprocess.run([sys.executable, os.path.join(HERE, "voice_fit.py"), "--plan", args.plan, "--audio", prepped,
                     "--out", os.path.join(args.out, "fit"), "--mode", "video", "--language", args.language,
                     "--model", args.model], check=True)
+    if args.breath:
+        import voice_gaps as VG
+        fv = os.path.join(args.out, "fit", "voice.wav")
+        raw_fit = os.path.join(args.out, "fit", "voice-breath.wav")
+        os.replace(fv, raw_fit)
+        x = VG.read(raw_fit)
+        y, m, db = VG.clean(x)
+        VG.write(fv, y)
+        log.append("breath: " + VG.report(x, y, m, db) + " (unprocessed: fit/voice-breath.wav)")
     open(os.path.join(args.out, "prep-log.txt"), "w", encoding="utf8").write("\n".join(log) + "\n")
     print("\n".join(log))
     print(f"-> {args.out}")
