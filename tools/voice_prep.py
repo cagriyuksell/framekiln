@@ -2,7 +2,7 @@
 # /// script
 # requires-python = ">=3.9"
 # dependencies = ["numpy", "faster-whisper"]
-# needs = ["ffmpeg on PATH with the rubberband filter", "voice_fit.py, voice_tone.py, word_timings.py beside this file"]
+# needs = ["ffmpeg on PATH with the rubberband filter", "voice_fit.py, voice_tone.py, word_timings.py beside this file", "pedalboard (Rubber Band R3) for --engine r3"]
 # ///
 """
 voice_prep.py - one command from a human take to a voice that sits on the video.
@@ -351,6 +351,55 @@ def even(path, plan, heard, pairs, amount, out):
     return report
 
 
+def r3_voice(path, plan, heard, pairs, pitch_st, formant, amount, cap, out):
+    """Rubber Band R3 (pedalboard.time_stretch, high quality) instead of PSOLA: measured on a real take, PSOLA
+    multiplied clicks and crackle 2.5x (241 -> 595 one-millisecond spikes) and its formant setting barely moved the
+    formants; R3 gave 121 and a true 5% formant drop. Two passes: the whole take's formants and pitch go down by the
+    formant ratio together (no joins), then each sentence, cut at the middle of its pauses (never inside speech),
+    gets the rest of the pitch shift plus its pull toward the take's median, with formants preserved, and its tempo."""
+    import parselmouth
+    import pedalboard as pb
+    sp = spans(plan, heard, pairs)
+    pts = cut_points(sp, VF.duration_of(path))
+    snd = parselmouth.Sound(path)
+    sr = int(snd.sampling_frequency)
+    x = snd.values[0].astype(np.float32)
+    f0s = []
+    for a, b, _, _ in sp:
+        v = snd.extract_part(a, b).to_pitch(time_step=0.01, pitch_floor=70, pitch_ceiling=350).selected_array["frequency"]
+        f0s.append(float(np.median(v[v > 0])) if (v > 0).any() else 0.0)
+    G = float(np.median([f for f in f0s if f > 0]))
+    fst = 12 * np.log2(formant) if formant and formant != 1 else 0.0
+    if fst:
+        x = pb.time_stretch(x[None, :], sr, 1.0, pitch_shift_in_semitones=fst, high_quality=True,
+                            preserve_formants=False)[0]
+    parts, report = [], []
+    for k, ((a, b, i0, i1), f) in enumerate(zip(sp, f0s)):
+        planned = plan[i1]["e"] - plan[i0]["s"]
+        tempo = min(1 + cap, max(1 - cap, (b - a) / max(0.05, planned))) if cap > 0 else 1.0
+        pull = max(-2.0, min(2.0, 12 * np.log2(G / f) * amount)) if f > 0 else 0.0
+        seg = x[int(pts[k] * sr):int(pts[k + 1] * sr)]
+        st = pitch_st - fst + pull
+        if len(seg) > sr * 0.05 and (abs(st) > 0.01 or abs(tempo - 1) > 0.001):
+            seg = pb.time_stretch(seg[None, :], sr, tempo, pitch_shift_in_semitones=st, high_quality=True,
+                                  preserve_formants=True)[0]
+        parts.append(seg.astype(np.float32))
+        report.append(f"  {plan[i0]['s']:6.2f} s  pitch {f:4.0f} -> {f * 2 ** ((pitch_st + pull) / 12):4.0f} Hz   tempo {tempo:.3f}")
+    r = int(0.01 * sr)
+    ramp = np.linspace(0, 1, r, dtype=np.float32)
+    y = parts[0]
+    for q in parts[1:]:                                 # 10 ms crossfade, in the pauses
+        if len(y) > r and len(q) > r:
+            y = np.concatenate([y[:-r], y[-r:] * (1 - ramp) + q[:r] * ramp, q[r:]])
+        else:
+            y = np.concatenate([y, q])
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "f32le", "-ac", "1", "-ar", str(sr), "-i", "-", "-ar", "48000",
+                    "-c:a", "pcm_s16le", out], input=np.clip(y, -1, 1).astype(np.float32).tobytes(), check=True)
+    report.insert(0, f"voice (Rubber Band R3, two passes): take median {G:.0f} Hz, preset {pitch_st:+.1f} st, formant {formant}, "
+                     f"pull {amount:.2f}, tempo cap +-{cap * 100:.0f}%")
+    return report
+
+
 def psola_voice(path, plan, heard, pairs, pitch_st, formant, amount, cap, out):
     """One pass per sentence with Praat's PSOLA (Change gender): pitch, formants and duration together.
     Each sentence's median pitch goes to   target = P * G * (f / G) ** (1 - amount)   where G is the take's median and
@@ -449,8 +498,9 @@ def main():
                     "take's median, 0 = off, 1 = all the way (capped)")
     ap.add_argument("--language", default="tr")
     ap.add_argument("--model", default="medium")
-    ap.add_argument("--engine", choices=["psola", "rubberband"], default="psola",
-                    help="pitch engine: psola (Praat, needs praat-parselmouth; natural on speech) or rubberband")
+    ap.add_argument("--engine", choices=["r3", "psola", "rubberband"], default="r3",
+                    help="pitch engine: r3 (Rubber Band R3 via pedalboard, fewest artifacts), psola (Praat) or "
+                         "rubberband (ffmpeg filter, two passes)")
     ap.add_argument("--breath", type=int, choices=[0, 1], default=1,
                     help="silence breaths, mouth clicks and lip noise between phrases (voice_gaps.py), 1 = on")
     ap.add_argument("--check-only", action="store_true")
@@ -489,12 +539,15 @@ def main():
     try:
         import parselmouth  # noqa: F401
         psola = args.engine != "rubberband"
+        if args.engine == "r3":
+            import pedalboard  # noqa: F401
     except ImportError:
-        psola = False
+        sys.exit("voice_prep: --engine r3 needs pedalboard and praat-parselmouth (pip install pedalboard praat-parselmouth)")
     if psola:
         pst, fr = VT.PRESETS[args.preset] if args.preset != "none" else (0.0, 1.0)
         nxt = os.path.join(work, "1b-voice.wav")
-        log += psola_voice(cur, plan, heard, pairs, pst, fr, args.even, args.max_nudge, nxt)
+        log += (r3_voice if args.engine == "r3" else psola_voice)(cur, plan, heard, pairs, pst, fr, args.even,
+                                                                   args.max_nudge, nxt)
         cur = nxt
         heard = VF.refine(transcribe(pcm(cur), args.language, name=args.model), VF.silences(cur))
         pairs = VF.match(plan, heard)
