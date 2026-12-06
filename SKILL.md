@@ -52,6 +52,7 @@ Read `references/voice-timing.md`. Choose a path: no voice, the user's recording
 - Before any paid call: count characters, check the current price, tell the user provider, model, voice, lines, characters, estimated cost, and that retakes cost again. Wait for an explicit yes. Tests are paid calls.
 - Until the yes, use a free scratch voice and label it "scratch, do not ship".
 - Generate one file per paragraph, join with pauses, let the user listen, then time every word (`tools/word_timings.py`), build captions, mix to the loudness target.
+- The user's own recording does not need to hit the planned seconds: optionally deepen it (`tools/voice_tone.py`), then fit voice and picture with `tools/voice_fit.py` and render through its `timemap.json` (`references/voice-timing.md`, step 7).
 
 Done when: `audio/voice.wav`, `words.json`, `captions.srt` and `mix.wav` exist and loudness is within target (`tools/loudness.sh measure`).
 
@@ -99,7 +100,7 @@ Done when: every user correction from this job is one Lessons line, and the Edit
 
 ## Reference map
 - `references/hooks.md`, `references/hooks.tr.md`: hook types, script rules, banned phrases.
-- `references/voice-timing.md`: voice paths, cost gate, timing, captions, loudness.
+- `references/voice-timing.md`: voice paths, cost gate, timing, captions, loudness, fitting a human recording, voice tone.
 - `references/scenes-and-engines.md`: engine per scene, motion craft, fonts, footage.
 - `references/director-loop.md`: roles, task template, audit list, revision format.
 - `references/qa.md`: checks, contact sheets, independent review.

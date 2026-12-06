@@ -147,19 +147,41 @@ def assign_script(segments, script_words):
 
 # ---------------------------------------------------------------- engines
 
-def load_faster_whisper(model):
+def load_faster_whisper(model, device="auto"):
     try:
         from faster_whisper import WhisperModel
     except ImportError:
         return None
-    return WhisperModel(model, device="auto", compute_type="int8")
+    return WhisperModel(model, device=device, compute_type="int8")
+
+
+def gpu_missing(err):
+    """A GPU is present but its CUDA libraries are not (cublas, cudnn): run on the CPU instead."""
+    return isinstance(err, (RuntimeError, OSError)) and re.search(r"cublas|cudnn|cuda", str(err), re.I)
+
+
+def pcm16k(path):
+    """Mono 16 kHz float samples via ffmpeg. Passing an array keeps faster-whisper off PyAV, whose newer
+    releases dropped an argument faster-whisper 1.2 still passes (TypeError: unexpected 'metadata_errors')."""
+    import numpy as np
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-f", "f32le", "-ac", "1", "-ar", "16000", "-"],
+                         capture_output=True, check=True).stdout
+    return np.frombuffer(raw, dtype=np.float32)
 
 
 def engine_words(path, args):
     model = load_faster_whisper(args.model)
     if model is None:
         return None
-    segs, _info = model.transcribe(path, word_timestamps=True, language=args.language, beam_size=5, vad_filter=False)
+    audio = pcm16k(path)
+    try:
+        segs = list(model.transcribe(audio, word_timestamps=True, language=args.language, beam_size=5, vad_filter=False)[0])
+    except Exception as err:
+        if not gpu_missing(err):
+            raise
+        print(f"note: GPU libraries missing ({str(err)[:60]}); running on the CPU", file=sys.stderr)
+        model = load_faster_whisper(args.model, device="cpu")
+        segs = list(model.transcribe(audio, word_timestamps=True, language=args.language, beam_size=5, vad_filter=False)[0])
     words, segments = [], []
     for s in segs:
         segments.append({"start": round(s.start, 3), "end": round(s.end, 3), "text": s.text.strip()})
@@ -172,7 +194,7 @@ def engine_words(path, args):
 
 def transcribe_segment(model_kind, model, wav, language):
     if model_kind == "faster-whisper":
-        segs, _ = model.transcribe(wav, language=language, beam_size=5)
+        segs, _ = model.transcribe(pcm16k(wav), language=language, beam_size=5)
         return " ".join(s.text.strip() for s in segs)
     result = model.transcribe(wav, language=language)
     return result.get("text", "").strip()

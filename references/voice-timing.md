@@ -10,7 +10,7 @@ Files in `videos/<slug>/audio/`: `lines/NN.wav` (one per paragraph), `voice.wav`
 | Path | Cost | Notes |
 |---|---|---|
 | No voice | free | on-screen type carries the story; captions become the script |
-| User's own recording | free | most authentic; go to step 4 |
+| User's own recording | free | most authentic; the reader does not need to hit the seconds, see step 7 |
 | Local text-to-speech (for example Kokoro, Piper) | free | check which languages each voice covers and read each voice model's license before commercial use |
 | Paid speech API (for example ElevenLabs, OpenAI) | per character or token | the user's own key, from the environment only |
 
@@ -96,3 +96,24 @@ bash tools/loudness.sh normalize audio/mix.wav audio/mix-14.wav -14 -1.5
 - Presenter footage and synthetic voice together: match integrated loudness within 1 LU, high-pass both near 80 Hz, crossfade 50-100 ms at each switch.
 - One-pass loudness normalisation misses by about half a LU; finish with the two-pass `normalize` and measure again.
 - Music and effects: the user's own, generated locally, or a license that allows the use (CC0, public domain, CC BY with credit). Record each file in `assets/CREDITS.md`.
+
+## 7. A human recording that does not hit the planned seconds
+When the scenes were timed to a planned `words.json` (a scratch voice or a plan) and the user then records the script, the user reads naturally and the tools fit the two together. Ask for one WAV per video, the same text (small slips are fine), a quiet room, 48 kHz.
+
+1. Optional tone first (`tools/voice_tone.py`), because it never changes duration:
+   ```bash
+   python3 tools/voice_tone.py audio/take.wav --samples audio/tone-samples   # original + light / medium / strong
+   python3 tools/voice_tone.py audio/take.wav audio/take-tone.wav --preset light
+   ```
+   Pitch down in semitones with formants kept, a small formant shift for a bigger body, then a broadcast EQ and compressor. Let the user pick by ear; past about -3 semitones most voices sound processed. Own voice only.
+2. Fit (`tools/voice_fit.py`). It transcribes the take with word timestamps (faster-whisper, CPU fallback when GPU libraries are missing), snaps word starts to the end of the preceding pause, aligns heard words to planned words, and needs at least 60% of planned words matched.
+   ```bash
+   python3 tools/voice_fit.py --plan audio/words.json --audio audio/take-tone.wav --text script.txt --out audio/fit --mode video
+   ```
+   - `--mode video` (default, best): the voice is kept as read; the picture follows it. Writes `timemap.json` (output time -> story time, monotone, sampled at `rate` Hz), `voice.wav` (lead trimmed or padded), `words.json` and `captions.srt` on the output timeline, and `fit-report.txt`.
+   - `--mode audio`: the picture is untouched; each sentence of the voice is time-stretched into its planned span. Use when the video is already final; beyond about +-12% stretch the voice sounds unnatural.
+3. Read `fit-report.txt`. Each sentence shows its speed (story seconds per output second); outside 0.88-1.14 it is flagged, because the animation there will look rushed or slow. Fix by a retake of that sentence or accept. The last line gives the constant shift after the last word: move any end card or transition planned there by that amount.
+4. Render with the map. A renderer that draws frame `i` by calling a pure `render(t)` must call it with `story(i / fps)`: linear interpolation over `timemap.story`, and the output length is `timemap.dur`. Captions drawn from the planned words at story time then land on the spoken words automatically. Mix music and effects under `voice.wav` and measure loudness (step 6).
+
+Done when: `fit-report.txt` has no unexplained flag, a contact frame at three sentence starts shows the caption on the word being spoken, and loudness is within target.
+
