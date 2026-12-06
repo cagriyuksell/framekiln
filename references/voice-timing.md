@@ -100,6 +100,17 @@ bash tools/loudness.sh normalize audio/mix.wav audio/mix-14.wav -14 -1.5
 ## 7. A human recording that does not hit the planned seconds
 When the scenes were timed to a planned `words.json` (a scratch voice or a plan) and the user then records the script, the user reads naturally and the tools fit the two together. Ask for one WAV per video, the same text (small slips are fine), a quiet room, 48 kHz.
 
+One command does all of it (`tools/voice_prep.py`); the steps below are what it runs, and each tool also works alone.
+```bash
+python3 tools/voice_prep.py --plan audio/words.json --audio take.wav --out audio/prep --preset light [--retake retake.wav] [--max-nudge 0.08]
+python3 tools/voice_prep.py --plan audio/words.json --audio take.wav --out audio/prep --check-only   # the assessment alone
+```
+- `check.txt`: loudness, noise floor and SNR, clipping, pitch median and range (under 4 semitones sounds monotone), tonal balance (presence 2-4 kHz under -16 dB against 300-1000 Hz sounds dull), speaking and articulation rate against the plan, pauses, and pronunciation flags. Each sentence is transcribed free and again with the script as a prompt; a planned word is flagged `heard as` when the free pass confidently hears another word, `unclear` when even the prompted pass doubts it, `high` when both hold. Same-sound spellings are not flagged (Turkish soft g, final devoicing, "tarafı ise" / "tarafıysa"). Speech recognition is a proxy for a listener, not a judge: read the flags to the user and let them decide which sentences to re-read.
+- Pronunciation is fixed by a re-read, never by synthesising words: the user records only the flagged sentences into one file and `--retake` splices each recognised sentence over the same sentence in the take, level-matched, with 10 ms crossfades at the pauses.
+- `--max-nudge` stretches each sentence of the voice toward its planned length, capped (default 8%; up to about 12% stays natural), pauses untouched. The time map then absorbs the rest, so the picture bends less.
+- Polish: clarity EQ when the take is dull, a light de-esser, light denoise when SNR is under 35 dB, then the tone preset (`none` to skip).
+
+
 1. Optional tone first (`tools/voice_tone.py`), because it never changes duration:
    ```bash
    python3 tools/voice_tone.py audio/take.wav --samples audio/tone-samples   # original + light / medium / strong
