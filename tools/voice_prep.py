@@ -10,6 +10,7 @@ voice_prep.py - one command from a human take to a voice that sits on the video.
   check    measure the raw take: loudness, noise floor, clipping, pitch and its range, speaking rate, pauses,
            tonal balance, and pronunciation flags (words that are heard as a different word, see below)
   retake   optional: splice re-read sentences from a second file over the same sentences in the take
+  even     one voice throughout: each sentence's median pitch, tonal balance and level pulled toward the take's median
   nudge    stretch each sentence of the voice toward its planned length, capped (default +-8%), pauses kept
   polish   clarity EQ when the take is dull, de-esser, then a deeper tone (voice_tone presets)
   fit      voice_fit.py --mode video: time map so the picture and captions follow the voice
@@ -23,7 +24,7 @@ re-read of that sentence (--retake); nothing here invents words in the speaker's
 
 usage
   python3 tools/voice_prep.py --plan audio/words.json --audio take.wav --out audio/prep [--preset medium]
-         [--retake retake.wav] [--max-nudge 0.08] [--language tr] [--check-only]
+         [--retake retake.wav] [--even 0.7] [--max-nudge 0.08] [--language tr] [--check-only]
 outputs in --out: check.txt, check.json, prepped.wav (the voice after retake, nudge and polish), fit/ (timemap.json,
 voice.wav, words.json, captions.srt, fit-report.txt)
 """
@@ -111,14 +112,9 @@ def spans(plan, heard, pairs):
 
 
 # ---------------------------------------------------------------- check
-def acoustics(path):
-    x = pcm(path).astype(float)
-    n = int(0.03 * FS)
-    fr = x[:len(x) // n * n].reshape(-1, n)
-    rms = 20 * np.log10(np.sqrt((fr ** 2).mean(1)) + 1e-9)
-    floor, speech = np.percentile(rms, 10), np.percentile(rms, 90)
+def pitch_track(x, gate):
+    """f0 every 10 ms on frames louder than `gate` (autocorrelation, 70-300 Hz)."""
     f0, N = [], int(0.04 * FS)
-    gate = 10 ** (np.percentile(rms, 60) / 20)
     for s in range(0, len(x) - N, int(0.01 * FS)):
         f = x[s:s + N]
         if np.sqrt((f ** 2).mean()) < gate:
@@ -129,19 +125,33 @@ def acoustics(path):
         k = lo + int(np.argmax(ac[lo:hi]))
         if ac[k] / ac[0] > 0.5:
             f0.append(FS / k)
-    f0 = np.array(f0) if f0 else np.array([0.0])
-    semis = 12 * np.log2(np.maximum(f0, 1) / max(1, np.median(f0)))
+    return np.array(f0) if f0 else np.array([0.0])
+
+
+def balance(x):
+    """Band energies against 300-1000 Hz, in dB: bass 80-300, presence 2-4k, air 4-8k."""
     S, fq = np.abs(np.fft.rfft(x)) ** 2, np.fft.rfftfreq(len(x), 1 / FS)
     band = lambda a, b: 10 * np.log10(S[(fq >= a) & (fq < b)].sum() + 1e-12)
     ref = band(300, 1000)
+    return band(80, 300) - ref, band(2000, 4000) - ref, band(4000, 8000) - ref
+
+
+def acoustics(path):
+    x = pcm(path).astype(float)
+    n = int(0.03 * FS)
+    fr = x[:len(x) // n * n].reshape(-1, n)
+    rms = 20 * np.log10(np.sqrt((fr ** 2).mean(1)) + 1e-9)
+    floor, speech = np.percentile(rms, 10), np.percentile(rms, 90)
+    f0 = pitch_track(x, 10 ** (np.percentile(rms, 60) / 20))
+    semis = 12 * np.log2(np.maximum(f0, 1) / max(1, np.median(f0)))
+    bass, presence, air = balance(x)
     lufs = re.findall(r"I:\s+(-?[\d.]+) LUFS", subprocess.run(["ffmpeg", "-hide_banner", "-i", path, "-af", "ebur128", "-f", "null", "-"],
                                                               capture_output=True, text=True, encoding="utf8", errors="replace").stderr)
     return {"lufs": float(lufs[-1]) if lufs else None, "noise_floor_db": round(floor, 1), "snr_db": round(speech - floor, 1),
             "clipped": int((np.abs(x) > 0.99).sum()), "f0_median": round(float(np.median(f0))),
             "f0_p10_p90": [round(float(v)) for v in np.percentile(f0, [10, 90])],
             "pitch_range_st": round(float(np.percentile(semis, 90) - np.percentile(semis, 10)), 1),
-            "bass_db": round(band(80, 300) - ref, 1), "presence_db": round(band(2000, 4000) - ref, 1),
-            "air_db": round(band(4000, 8000) - ref, 1)}
+            "bass_db": round(bass, 1), "presence_db": round(presence, 1), "air_db": round(air, 1)}
 
 
 def check(path, plan, language, name):
@@ -208,15 +218,34 @@ def check_text(c):
 
 
 # ---------------------------------------------------------------- retake / nudge
+def af_of(gain=0.0, tempo=1.0, eq=""):
+    f = [f"volume={gain:.2f}dB"]
+    if abs(tempo - 1) > 1e-3:
+        f.append(f"rubberband=tempo={tempo:.4f}:pitchq=quality:transients=smooth")
+    if eq:
+        f.append(eq)
+    return ",".join(f)
+
+
+def shift_keep_body(path, semis):
+    """Move the pitch by `semis` and put the formants back (rubberband moves both; see voice_tone.py)."""
+    ratio = 2 ** (semis / 12)
+    x = np.frombuffer(VT.ff(["-i", path, "-ac", "1", "-ar", str(VT.FS), "-af", f"rubberband=pitch={ratio:.6f}:pitchq=quality",
+                             "-f", "f32le", "-"]), np.float32).astype(float)
+    y = VT.warp(x, 1 / ratio)
+    VT.ff(["-f", "f32le", "-ar", str(VT.FS), "-ac", "1", "-i", "-", "-c:a", "pcm_s16le", path], y.astype(np.float32).tobytes())
+
+
 def splice(path, pieces, out):
-    """pieces: [(src, a, b, gain_db, tempo)] joined with 10 ms crossfades."""
+    """pieces: [(src, a, b, ffmpeg_filter, pitch_semitones)] joined with 10 ms crossfades."""
     tmp, k = [], 0
-    for src, a, b, gain, tempo in pieces:
+    for src, a, b, af, semis in pieces:
         if b - a < 0.02:
             continue
         seg = f"{out}.part{k:03d}.wav"
-        af = f"volume={gain:.2f}dB" + (f",rubberband=tempo={tempo:.4f}:pitchq=quality:transients=smooth" if abs(tempo - 1) > 1e-3 else "")
         ff("-ss", f"{a:.3f}", "-to", f"{b:.3f}", "-i", src, "-af", af, "-ac", "1", "-ar", "48000", seg)
+        if abs(semis) >= 0.05:
+            shift_keep_body(seg, semis)
         tmp.append(seg)
         k += 1
     if len(tmp) == 1:
@@ -260,13 +289,59 @@ def retake(path, rpath, plan, heard, pairs, language, name, out):
         if i0 in rsp:
             ra, rb = rsp[i0]
             gain = rms_db(path, a, b) - rms_db(rpath, ra, rb)
-            pieces += [(path, lo, a - 0.03, 0, 1), (rpath, max(0, ra - 0.03), rb + 0.06, gain, 1), (path, b + 0.06, hi, 0, 1)]
+            pieces += [(path, lo, a - 0.03, af_of(), 0), (rpath, max(0, ra - 0.03), rb + 0.06, af_of(gain), 0),
+                       (path, b + 0.06, hi, af_of(), 0)]
             used.append(" ".join(plan[i]["w"] for i in range(i0, i1 + 1)))
         else:
-            pieces.append((path, lo, hi, 0, 1))
+            pieces.append((path, lo, hi, af_of(), 0))
     if used:
         splice(path, pieces, out)
     return used
+
+
+def even(path, plan, heard, pairs, amount, out):
+    """One voice from start to end. Pulls each sentence's median pitch, then its tonal balance (bass, presence, air)
+    and level, toward the take's median by `amount` (0-1), capped (2 st, 4-5 dB). Movement inside a sentence -
+    intonation, emphasis - is untouched; only the sentence's centre moves. Distance to the mic changes bass and
+    presence and a raised voice changes pitch; this is what makes one take sound like several sittings.
+    Two passes: a male voice's pitch sits inside the bass band, so colour is measured after the pitch has moved."""
+    sp = spans(plan, heard, pairs)
+    pts = cut_points(sp, VF.duration_of(path))
+    clip = lambda v, m: float(max(-m, min(m, v)))
+
+    def profile(src, spans_):
+        rows = []
+        for a, b in spans_:
+            x = pcm(src, a=a, b=b).astype(float)
+            f0 = pitch_track(x, 0.7 * np.sqrt((x ** 2).mean()))
+            rows.append((float(np.median(f0)), 20 * np.log10(np.sqrt((x ** 2).mean()) + 1e-9), *balance(x)))
+        return np.array(rows)
+
+    P = profile(path, [(a, b) for a, b, _, _ in sp])
+    ref_f0 = np.median(P[:, 0])
+    semis = [clip(amount * 12 * np.log2(ref_f0 / f0), 2.0) if f0 > 0 else 0.0 for f0 in P[:, 0]]
+    mid = out + ".pitch.wav"
+    splice(path, [(path, pts[k], pts[k + 1], af_of(), semis[k]) for k in range(len(sp))], mid)
+    # every 10 ms crossfade pulls later audio earlier by 10 ms
+    sp2 = [(a - 0.01 * k, b - 0.01 * k) for k, (a, b, _, _) in enumerate(sp)]
+    pts2 = [t - 0.01 * max(0, k - 1) for k, t in enumerate(pts)]
+    pts2[-1] = VF.duration_of(mid)
+    Q = profile(mid, sp2)
+    ref = np.median(Q, axis=0)
+    pieces, report = [], []
+    for k, (row, (_, _, i0, _)) in enumerate(zip(Q, sp)):
+        _, lvl, bass, pres, air = row
+        cb, cp, ca = clip(amount * (ref[2] - bass), 4), clip(amount * (ref[3] - pres), 5), clip(amount * (ref[4] - air), 5)
+        gain = clip(amount * (ref[1] - lvl), 4)
+        eq = f"bass=g={cb:.2f}:f=150:w=0.7,equalizer=f=3000:t=q:w=0.9:g={cp:.2f},highshelf=f=5500:g={ca:.2f}"
+        pieces.append((mid, pts2[k], pts2[k + 1], af_of(gain, eq=eq), 0))
+        report.append(f"  {plan[i0]['s']:6.2f} s  pitch {P[k, 0]:4.0f} Hz {semis[k]:+.2f} st   level {gain:+.1f} dB   "
+                      f"bass {cb:+.1f}  presence {cp:+.1f}  air {ca:+.1f} dB")
+    splice(mid, pieces, out)
+    os.remove(mid)
+    report.insert(0, f"even (amount {amount:.2f}); before: pitch spread {12 * np.log2(P[:, 0].max() / P[:, 0].min()):.1f} st, "
+                     f"level {np.ptp(P[:, 1]):.1f} dB, bass {np.ptp(Q[:, 2]):.1f} dB, presence {np.ptp(P[:, 3]):.1f} dB")
+    return report
 
 
 def nudge(path, plan, heard, pairs, cap, out):
@@ -276,7 +351,7 @@ def nudge(path, plan, heard, pairs, cap, out):
     for k, (a, b, i0, i1) in enumerate(sp):
         planned = plan[i1]["e"] - plan[i0]["s"]
         tempo = min(1 + cap, max(1 - cap, (b - a) / max(0.05, planned)))   # >1 shortens the voice
-        pieces += [(path, pts[k], a, 0, 1), (path, a, b, 0, tempo), (path, b, pts[k + 1], 0, 1)]
+        pieces += [(path, pts[k], a, af_of(), 0), (path, a, b, af_of(tempo=tempo), 0), (path, b, pts[k + 1], af_of(), 0)]
         report.append(f"  {plan[i0]['s']:6.2f} s  voice {b - a:5.2f} s, plan {planned:5.2f} s -> tempo {tempo:.3f}")
     splice(path, pieces, out)
     return report
@@ -291,6 +366,8 @@ def main():
     ap.add_argument("--retake")
     ap.add_argument("--preset", choices=list(VT.PRESETS) + ["none"], default="light")
     ap.add_argument("--max-nudge", type=float, default=0.08, help="largest voice tempo change per sentence (0 = off)")
+    ap.add_argument("--even", type=float, default=0.7, help="pull each sentence's pitch, colour and level toward the "
+                    "take's median, 0 = off, 1 = all the way (capped)")
     ap.add_argument("--language", default="tr")
     ap.add_argument("--model", default="medium")
     ap.add_argument("--check-only", action="store_true")
@@ -326,6 +403,10 @@ def main():
             cur = nxt
             heard = VF.refine(transcribe(pcm(cur), args.language, name=args.model), VF.silences(cur))
             pairs = VF.match(plan, heard)
+    if args.even > 0:
+        nxt = os.path.join(work, "1b-even.wav")
+        log += even(cur, plan, heard, pairs, args.even, nxt)
+        cur = nxt
     if args.max_nudge > 0:
         nxt = os.path.join(work, "2-nudge.wav")
         log.append("nudge (cap +-%d%%):" % round(args.max_nudge * 100))
