@@ -79,7 +79,8 @@ def model(name):
 def transcribe(x, language, prompt=None, name="medium"):
     segs, _ = model(name).transcribe(x, language=language, word_timestamps=True, beam_size=5,
                                      condition_on_previous_text=False, initial_prompt=prompt)
-    return [{"w": w.word.strip(), "s": w.start, "e": w.end, "p": w.probability} for s in segs for w in s.words]
+    return VF.spell_numbers([{"w": w.word.strip(), "s": w.start, "e": w.end, "p": w.probability} for s in segs for w in s.words],
+                            language)
 
 
 VOICING = str.maketrans("zbdcgğv", "sptçkkf")
@@ -248,6 +249,11 @@ def splice(path, pieces, out):
             shift_keep_body(seg, semis)
         tmp.append(seg)
         k += 1
+    join(tmp, out)
+
+
+def join(tmp, out):
+    """Concatenate wav files with 10 ms crossfades and delete them."""
     if len(tmp) == 1:
         os.replace(tmp[0], out)
         return
@@ -344,6 +350,78 @@ def even(path, plan, heard, pairs, amount, out):
     return report
 
 
+def psola_voice(path, plan, heard, pairs, pitch_st, formant, amount, cap, out):
+    """One pass per sentence with Praat's PSOLA (Change gender): pitch, formants and duration together.
+    Each sentence's median pitch goes to   target = P * G * (f / G) ** (1 - amount)   where G is the take's median and
+    P the preset's pitch ratio, so sentences move toward one voice while the intonation inside them (pitch range
+    factor 1) stays. Duration follows the plan within +-cap. PSOLA moves whole pitch periods, so small shifts on
+    speech sound natural; a phase vocoder applied twice (the old even + tone path) sounded metallic."""
+    import parselmouth
+    from parselmouth.praat import call
+    sp = spans(plan, heard, pairs)
+    pts = cut_points(sp, VF.duration_of(path))
+    snd = parselmouth.Sound(path)
+    f0s = []
+    for a, b, _, _ in sp:
+        pitch = snd.extract_part(a, b).to_pitch(time_step=0.01, pitch_floor=70, pitch_ceiling=350)
+        v = pitch.selected_array["frequency"]
+        f0s.append(float(np.median(v[v > 0])) if (v > 0).any() else 0.0)
+    G = float(np.median([f for f in f0s if f > 0]))
+    P = 2 ** (pitch_st / 12)
+    files, report = [], []
+    for k, ((a, b, i0, i1), f) in enumerate(zip(sp, f0s)):
+        planned = plan[i1]["e"] - plan[i0]["s"]
+        tempo = min(1 + cap, max(1 - cap, (b - a) / max(0.05, planned))) if cap > 0 else 1.0
+        if f > 0:
+            pull = 12 * np.log2(G / f) * amount
+            pull = max(-2.0, min(2.0, pull))
+            target = f * P * 2 ** (pull / 12)
+        for lo, hi, voiced in ((pts[k], a, False), (a, b, True), (b, pts[k + 1], False)):
+            if hi - lo < 0.02:
+                continue
+            seg = snd.extract_part(lo, hi, preserve_times=False)
+            if voiced and f > 0:
+                try:
+                    seg = call(seg, "Change gender", 70, 350, formant, target, 1.0, 1 / tempo)
+                except Exception:
+                    pass
+            fn = f"{out}.part{len(files):03d}.wav"
+            seg.save(fn, "WAV")
+            files.append(fn)
+        report.append(f"  {plan[i0]['s']:6.2f} s  pitch {f:4.0f} -> {target if f > 0 else 0:4.0f} Hz   tempo {tempo:.3f}")
+    norm_rate = []
+    for fn in files:                                   # Praat keeps the input rate; make every part 48 kHz mono
+        tmp = fn + ".r.wav"
+        ff("-i", fn, "-ac", "1", "-ar", "48000", tmp)
+        os.replace(tmp, fn)
+    join(files, out)
+    report.insert(0, f"voice (PSOLA, one pass): take median {G:.0f} Hz, preset {pitch_st:+.1f} st, formant {formant}, "
+                     f"pull {amount:.2f}, tempo cap +-{cap * 100:.0f}%")
+    return report
+
+
+def colour(path, plan, heard, pairs, amount, out):
+    """Pull each sentence's tonal balance and level toward the take's median (no pitch change)."""
+    sp = spans(plan, heard, pairs)
+    pts = cut_points(sp, VF.duration_of(path))
+    rows = []
+    for a, b, _, _ in sp:
+        x = pcm(path, a=a, b=b).astype(float)
+        rows.append((20 * np.log10(np.sqrt((x ** 2).mean()) + 1e-9), *balance(x)))
+    Q = np.array(rows)
+    ref = np.median(Q, axis=0)
+    clip = lambda v, m: float(max(-m, min(m, v)))
+    pieces, report = [], [f"colour (amount {amount:.2f}): level spread {np.ptp(Q[:, 0]):.1f} dB, bass {np.ptp(Q[:, 1]):.1f} dB, "
+                          f"presence {np.ptp(Q[:, 2]):.1f} dB"]
+    for k, (lvl, bass, pres, air) in enumerate(Q):
+        cb, cp, ca = clip(amount * (ref[1] - bass), 4), clip(amount * (ref[2] - pres), 5), clip(amount * (ref[3] - air), 5)
+        gain = clip(amount * (ref[0] - lvl), 4)
+        eq = f"bass=g={cb:.2f}:f=150:w=0.7,equalizer=f=3000:t=q:w=0.9:g={cp:.2f},highshelf=f=5500:g={ca:.2f}"
+        pieces.append((path, pts[k], pts[k + 1], af_of(gain, eq=eq), 0))
+    splice(path, pieces, out)
+    return report
+
+
 def nudge(path, plan, heard, pairs, cap, out):
     sp = spans(plan, heard, pairs)
     pts = cut_points(sp, VF.duration_of(path))
@@ -370,6 +448,8 @@ def main():
                     "take's median, 0 = off, 1 = all the way (capped)")
     ap.add_argument("--language", default="tr")
     ap.add_argument("--model", default="medium")
+    ap.add_argument("--engine", choices=["psola", "rubberband"], default="psola",
+                    help="pitch engine: psola (Praat, needs praat-parselmouth; natural on speech) or rubberband")
     ap.add_argument("--check-only", action="store_true")
     args = ap.parse_args()
     for s in (sys.stdout, sys.stderr):
@@ -403,11 +483,27 @@ def main():
             cur = nxt
             heard = VF.refine(transcribe(pcm(cur), args.language, name=args.model), VF.silences(cur))
             pairs = VF.match(plan, heard)
-    if args.even > 0:
+    try:
+        import parselmouth  # noqa: F401
+        psola = args.engine != "rubberband"
+    except ImportError:
+        psola = False
+    if psola:
+        pst, fr = VT.PRESETS[args.preset] if args.preset != "none" else (0.0, 1.0)
+        nxt = os.path.join(work, "1b-voice.wav")
+        log += psola_voice(cur, plan, heard, pairs, pst, fr, args.even, args.max_nudge, nxt)
+        cur = nxt
+        heard = VF.refine(transcribe(pcm(cur), args.language, name=args.model), VF.silences(cur))
+        pairs = VF.match(plan, heard)
+        if args.even > 0:
+            nxt = os.path.join(work, "1c-colour.wav")
+            log += colour(cur, plan, heard, pairs, args.even, nxt)
+            cur = nxt
+    if not psola and args.even > 0:
         nxt = os.path.join(work, "1b-even.wav")
         log += even(cur, plan, heard, pairs, args.even, nxt)
         cur = nxt
-    if args.max_nudge > 0:
+    if not psola and args.max_nudge > 0:
         nxt = os.path.join(work, "2-nudge.wav")
         log.append("nudge (cap +-%d%%):" % round(args.max_nudge * 100))
         log += nudge(cur, plan, heard, pairs, args.max_nudge, nxt)
@@ -422,11 +518,12 @@ def main():
     log.append("clarity: " + ",".join(pre))
     cur = nxt
     prepped = os.path.join(args.out, "prepped.wav")
-    if args.preset == "none":
-        ff("-i", cur, "-af", "loudnorm=I=-16:TP=-1.5:LRA=9,aresample=48000", prepped)
+    if args.preset == "none" or psola:
+        ff("-i", cur, "-af", VT.CHAIN if psola and args.preset != "none" else "loudnorm=I=-16:TP=-1.5:LRA=9,aresample=48000",
+           "-ac", "1", "-ar", "48000", prepped)
     else:
         VT.process(cur, prepped, *VT.PRESETS[args.preset])
-    log.append(f"tone: {args.preset}")
+    log.append(f"tone: {args.preset}" + (" (PSOLA pass above + broadcast chain)" if psola else ""))
     subprocess.run([sys.executable, os.path.join(HERE, "voice_fit.py"), "--plan", args.plan, "--audio", prepped,
                     "--out", os.path.join(args.out, "fit"), "--mode", "video", "--language", args.language,
                     "--model", args.model], check=True)

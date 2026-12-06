@@ -69,6 +69,51 @@ def load_words(path):
     return out, duration
 
 
+TR_ONES = ["", "bir", "iki", "üç", "dört", "beş", "altı", "yedi", "sekiz", "dokuz"]
+TR_TENS = ["", "on", "yirmi", "otuz", "kırk", "elli", "altmış", "yetmiş", "seksen", "doksan"]
+
+
+def tr_number(n):
+    """Turkish words for 0 <= n < 10**9: 2010 -> ['iki', 'bin', 'on']."""
+    if n == 0:
+        return ["sıfır"]
+    out = []
+    for value, name in ((10 ** 6, "milyon"), (1000, "bin")):
+        q, n = divmod(n, value)
+        if q:
+            out += ([] if (q == 1 and name == "bin") else tr_number(q)) + [name]
+    h, n = divmod(n, 100)
+    if h:
+        out += ([] if h == 1 else [TR_ONES[h]]) + ["yüz"]
+    t, o = divmod(n, 10)
+    out += [w for w in (TR_TENS[t], TR_ONES[o]) if w]
+    return out
+
+
+def spell_numbers(words, language="tr"):
+    """Speech recognisers write numbers as digits ("10 .000", "2010"); a script spells them out. Split each
+    numeric token into its spoken words, sharing the token's time span, so they can be matched. Turkish only."""
+    if language not in (None, "tr"):
+        return words
+    merged = []
+    for w in words:                                   # "10" + ".000" -> "10.000"
+        if merged and re.fullmatch(r"[.,]\d{3}[.,!?]?", w["w"].strip()) and re.search(r"\d$", merged[-1]["w"].strip()):
+            merged[-1] = {**merged[-1], "w": merged[-1]["w"].strip() + w["w"].strip(), "e": w["e"]}
+        else:
+            merged.append(dict(w))
+    out = []
+    for w in merged:
+        m = re.fullmatch(r"(\d{1,3}(?:[.,]\d{3})+|\d+)(['’]?\w*)([.,!?]?)", w["w"].strip())
+        if not m:
+            out.append(w)
+            continue
+        parts = tr_number(int(re.sub(r"[.,]", "", m.group(1))))
+        parts[-1] += m.group(3)
+        step = (w["e"] - w["s"]) / len(parts)
+        out += [{**w, "w": t, "s": w["s"] + k * step, "e": w["s"] + (k + 1) * step} for k, t in enumerate(parts)]
+    return out
+
+
 def match(plan, heard):
     """Pairs (plan index, heard index) of the same word, in order (ASR may drop, merge or misspell words)."""
     a, b = [norm(x["w"]) for x in plan], [norm(x["w"]) for x in heard]
@@ -243,7 +288,7 @@ def main():
             cmd += ["--text", args.text]
         subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL)
     heard, _ = load_words(heard_path)
-    heard = refine(heard, silences(args.audio))
+    heard = refine(spell_numbers(heard, args.language), silences(args.audio))
 
     pairs = match(plan, heard)
     share = len(pairs) / len(plan)
